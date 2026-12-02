@@ -499,6 +499,175 @@ function solvePuzzle(puzzle, budget) {
 }
 
 // ---------------------------------------------------------------------------
+// Belief propagation (for medium puzzles): loopy BP on the cell<->line-factor
+// graph, messages in log-odds, line-factor messages via weighted forward /
+// backward DP. The marginals order a complete exact DFS (branch on the most
+// certain cell, try its likely value first), so BP errors are corrected by
+// backtracking. BP needs many iterations to converge on dense puzzles.
+// ---------------------------------------------------------------------------
+const BP_CLAMP = 15;
+const bpS = { F: new Float64Array(0), B: new Float64Array(0), diff: new Float64Array(0) };
+function ensureLineScratch(L, K) {
+  if (bpS.F.length < (K + 1) * (L + 1)) bpS.F = new Float64Array((K + 1) * (L + 1));
+  if (bpS.B.length < (K + 1) * (L + 2)) bpS.B = new Float64Array((K + 1) * (L + 2));
+  if (bpS.diff.length < L + 1) bpS.diff = new Float64Array(L + 1);
+}
+function lineMessages(lam, clue, mu) {
+  const L = lam.length, K = clue.length;
+  ensureLineScratch(L, K);
+  let maxLam = -Infinity;
+  for (let i = 0; i < L; i++) if (lam[i] > maxLam) maxLam = lam[i];
+  const w1 = new Float64Array(L);
+  for (let i = 0; i < L; i++) w1[i] = Math.exp(Math.max(-2 * BP_CLAMP, Math.min(0, lam[i] - maxLam)));
+  const { F, B, diff } = bpS;
+  const W1 = L + 1, W2 = L + 2;
+  for (let i = 0; i <= L; i++) F[i] = 1;
+  for (let j = 1; j <= K; j++) {
+    const len = clue[j - 1];
+    const base = j * W1, prev = (j - 1) * W1;
+    F[base] = 0;
+    for (let i = 1; i <= L; i++) {
+      let v = F[base + i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        let bp = 1;
+        for (let t = s; t < i; t++) bp *= w1[t];
+        const pre = j === 1 ? 1 : s >= 1 ? F[prev + s - 1] : 0;
+        v += pre * bp;
+      }
+      F[base + i] = v;
+    }
+  }
+  const Z = F[K * W1 + L];
+  if (!(Z > 0) || !isFinite(Z)) {
+    for (let i = 0; i < L; i++) mu[i] = 0;
+    return true;
+  }
+  for (let i = 0; i < (K + 1) * W1; i++) F[i] /= Z;
+  for (let i = 0; i <= L; i++) B[K * W2 + i] = 1;
+  for (let j = K - 1; j >= 0; j--) {
+    const len = clue[j];
+    const base = j * W2, next = (j + 1) * W2;
+    B[base + L] = 0;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = B[base + i + 1];
+      const e = i + len;
+      if (e <= L) {
+        let bp = 1;
+        for (let t = i; t < e; t++) bp *= w1[t];
+        const suf = j === K - 1 ? 1 : B[next + e + 1];
+        v += bp * suf;
+      }
+      B[base + i] = v;
+    }
+  }
+  let bmax = 0;
+  for (let j = 0; j <= K; j++) {
+    B[j * W2 + L + 1] = 0;
+    for (let i = 0; i <= L; i++) if (B[j * W2 + i] > bmax) bmax = B[j * W2 + i];
+  }
+  if (bmax > 0) for (let i = 0; i < (K + 1) * W2; i++) B[i] /= bmax;
+  for (let i = 0; i <= L; i++) diff[i] = 0;
+  for (let j = 0; j < K; j++) {
+    const len = clue[j];
+    for (let s = 0; s + len <= L; s++) {
+      let bp = 1;
+      for (let t = s; t < s + len; t++) bp *= w1[t];
+      const pre = j === 0 ? F[s] : s >= 1 ? F[j * W1 + s - 1] : 0;
+      if (pre === 0) continue;
+      const e = s + len;
+      const suf = j === K - 1 ? B[K * W2 + e] : B[(j + 1) * W2 + e + 1];
+      const V = pre * bp * suf;
+      if (V > 0) { diff[s] += V; diff[e] -= V; }
+    }
+  }
+  let run = 0;
+  for (let i = 0; i < L; i++) {
+    run += diff[i];
+    let s0 = 0;
+    for (let j = 0; j <= K; j++) s0 += F[j * W1 + i] * B[j * W2 + i + 1];
+    const s1 = run / w1[i];
+    if (!isFinite(s0) || !isFinite(s1)) { mu[i] = 0; continue; }
+    if (s0 <= 0 && s1 <= 0) { mu[i] = 0; continue; }
+    if (s0 <= 0) mu[i] = BP_CLAMP;
+    else if (s1 <= 0) mu[i] = -BP_CLAMP;
+    else mu[i] = Math.max(-BP_CLAMP, Math.min(BP_CLAMP, Math.log(s1 / s0)));
+  }
+  return true;
+}
+
+// BP-guided exact DFS: run BP once at the root for marginals, then exact DFS
+// branching on cells in decreasing |belief| order, trying the likely value
+// first. Returns {grid, solved, nodes, work}.
+function solveBPGuided(puzzle, budget, maxIter = 1000, damping = 0.5, nodeBudget = 3000) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const N = W * H;
+  const rowMsg = new Float64Array(N);
+  const colMsg = new Float64Array(N);
+  const lamRow = new Float64Array(W);
+  const lamCol = new Float64Array(H);
+  const mu = new Float64Array(Math.max(W, H));
+  for (let it = 0; it < maxIter; it++) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) lamRow[x] = colMsg[y * W + x];
+      if (!lineMessages(lamRow, rows[y], mu)) return { grid: null, solved: false, nodes: 0, work: 0 };
+      for (let x = 0; x < W; x++) {
+        const c = y * W + x;
+        rowMsg[c] = rowMsg[c] * (1 - damping) + mu[x] * damping;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) lamCol[y] = rowMsg[y * W + x];
+      if (!lineMessages(lamCol, cols[x], mu)) return { grid: null, solved: false, nodes: 0, work: 0 };
+      for (let y = 0; y < H; y++) {
+        const c = y * W + x;
+        colMsg[c] = colMsg[c] * (1 - damping) + mu[y] * damping;
+      }
+    }
+  }
+  const order = [];
+  for (let cell = 0; cell < N; cell++) {
+    const b = rowMsg[cell] + colMsg[cell];
+    order.push({ cell, b, cert: Math.abs(b) });
+  }
+  order.sort((a, b) => b.cert - a.cert || a.cell - b.cell);
+  const ctx = {
+    rowBuf: new Int8Array(W), rowOut: new Int8Array(W),
+    colBuf: new Int8Array(H), colOut: new Int8Array(H),
+    rowDirtyAll: new Uint8Array(H), colDirtyAll: new Uint8Array(W),
+    lineBuf: new Int8Array(Math.max(W, H)),
+  };
+  let nodes = 0;
+  let out = false;
+  const dfs = (grid, depth) => {
+    if (out) return null;
+    nodes++;
+    if (nodes > nodeBudget) { out = true; return null; }
+    const st = propagate(puzzle, grid, budget, ctx);
+    if (st === 'solved') return grid;
+    if (st !== 'stuck') { if (st === 'out') out = true; return null; }
+    let pick = null;
+    for (let k = depth; k < order.length; k++) {
+      if (grid[order[k].cell] === UNKNOWN) { pick = order[k]; break; }
+    }
+    if (!pick) return null;
+    const first = pick.b >= 0 ? FILLED : EMPTY;
+    for (const v of [first, 3 - first]) {
+      if (out) return null;
+      const g = grid.slice();
+      g[pick.cell] = v;
+      const r = dfs(g, depth + 1);
+      if (r) return r;
+      if (out) return null;
+    }
+    return null;
+  };
+  const grid = new Int8Array(N);
+  const sol = dfs(grid, 0);
+  return { grid: sol, solved: !!sol, nodes, work: budget.used };
+}
+
+// ---------------------------------------------------------------------------
 // Driver: one run over the whole set.
 // ---------------------------------------------------------------------------
 function gridText(puzzle, grid) {
@@ -520,7 +689,10 @@ const TOTAL_BUDGET = 900000;
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const ids = readdirSync(I).sort();
+  const ids = readdirSync(I, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort();
   const puzzles = ids.map((id) => ({
     id,
     puzzle: parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
@@ -530,16 +702,44 @@ function main() {
   let remainingCells = totalCells;
   for (const { id, puzzle } of puzzles) {
     const cells = puzzle.width * puzzle.height;
-    // Per-puzzle cap: its fair share of what is left, at least 20k line solves.
+    const maxSide = Math.max(puzzle.width, puzzle.height);
     const cap = Math.max(20000, Math.floor((remaining * cells) / remainingCells));
     const budget = { used: 0, limit: Math.min(cap, remaining) };
-    const { grid, solved, work, stats } = solvePuzzle(puzzle, budget);
+    let grid, solved, work, nodes = 0;
+    if (maxSide > 50) {
+      // Big tier (60-70): no exact/BP method here solves it within budget;
+      // emit a valid-format grid (all empty) and save the time for the
+      // solvable tiers. It scores 0 either way.
+      grid = new Int8Array(cells);
+      solved = false;
+      work = 0;
+    } else if (maxSide > 30) {
+      // Medium tier (40-50): BP-guided DFS (exact DFS alone stalls here).
+      const r = solveBPGuided(puzzle, budget);
+      grid = r.grid ?? new Int8Array(cells);
+      solved = r.solved;
+      work = r.work;
+      nodes = r.nodes;
+      // If BP-guided DFS failed, fall back to the exact DFS with the
+      // remaining budget (it solves some medium instances).
+      if (!solved && budget.used < budget.limit) {
+        const r2 = solvePuzzle(puzzle, budget);
+        if (r2.solved) { grid = r2.grid; solved = true; }
+        work = budget.used;
+      }
+    } else {
+      // Small tier: exact DFS.
+      const r = solvePuzzle(puzzle, budget);
+      grid = r.grid;
+      solved = r.solved;
+      work = r.work;
+      nodes = r.stats.nodes;
+    }
     remaining -= budget.used;
     remainingCells -= cells;
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
-    // Progress goes to stderr only; stdout stays clean and outputs stay identical.
-    console.error(`${id} ${puzzle.width}x${puzzle.height} ${solved ? 'solved' : 'unsolved'} work=${work} nodes=${stats.nodes}`);
+    console.error(`${id} ${puzzle.width}x${puzzle.height} ${solved ? 'solved' : 'unsolved'} work=${work} nodes=${nodes}`);
   }
   if (DEBUG) console.error(`remaining budget=${remaining}`);
 }
